@@ -415,6 +415,13 @@ public class Db {
         return use().countBy(table, whereOrField, paraArray);
     }
 
+    /**
+     * 用法：Db.existsBy("account", "id = ? and deleted = false", 123);
+     */
+    public static boolean existsBy(String table, String whereOrField, Object... paraArray) {
+        return use().existsBy(table, whereOrField, paraArray);
+    }
+
     // batch 操作 --------------------------------------------------------------------------
 
     /**
@@ -529,6 +536,8 @@ public class Db {
      *     }
      * });
      * </pre>
+     *
+     * @see cn.aifei.db.transaction.Transaction#onCommitSuccess(Runnable) 提交成功后使授权缓存失效的示例
      */
     public static <R> R transaction(Atom<R> atom) {
         return use().transaction(atom);
