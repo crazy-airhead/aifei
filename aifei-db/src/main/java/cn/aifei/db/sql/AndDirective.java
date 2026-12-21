@@ -16,18 +16,17 @@
 
 package cn.aifei.db.sql;
 
-import cn.aifei.db.core.SqlPara;
 import cn.aifei.enjoy.Directive;
 import cn.aifei.enjoy.Env;
-import cn.aifei.enjoy.TemplateException;
 import cn.aifei.enjoy.expr.ast.ExprList;
 import cn.aifei.enjoy.io.Writer;
 import cn.aifei.enjoy.stat.Scope;
 
 /**
- * #and 指令生成 and 查询条件。只有在参数值不为 null 时才生成 sql，消除大量 #if 指令判断代码。
+ * #and（别名 #AND）指令生成 and 查询条件。与 #where 搭配时，首个生效的条件使用 WHERE，后续条件使用 AND。
+ * 参数值为 null 或空字符串时会自动跳过，无需额外的 #if 判断。
  *
- * <pre>
+ * <pre>{@code
  * 一、用法
  *  1: 格式 #and(field, operator, para)
  *
@@ -38,16 +37,23 @@ import cn.aifei.enjoy.stat.Scope;
  *     由于 field 这部分会原样生成到 sql ，所以用法更灵活，例如：
  *        #and('id - 1', '>', 100) 将生成 and id - 1 > 100 这样合法的 sql
  *
- *  3: operator 为操作符。必须是字符串常量
+ *  3: operator 为操作符。必须是字符串常量，操作符前后不能有空格
  *        #and(id, '=', id)
  *
- *     针对 like、not like 添加的扩展操作符:
- *        contains    等价于 like '%' + value + '%'
- *        notContains 等价于 not like '%' + value + '%'
- *        startsWith  等价于 like value + '%'
- *        endsWith    等价于 like '%' + value
+ *     操作符支持全大写或全小写，单词之间用一个空格。例如 'STARTS WITH' 和 'starts with' 等价。
  *
- *     注意：所有操作符仅支持全部大写或全部小写字母（notContains、startsWith、endsWith 除外），且前后不能有空格。
+ *     like 和 like raw 保留 SQL 通配符。contains、starts with、ends with 按字面量匹配，
+ *     自动转义参数中的 %、_ 和 [。
+ *
+ *     假设有四个文件 axb、axb.txt、a_b.txt 和 log.a_b。用参数值 a_b 匹配文件名，结果如下。
+ *        操作符             生成的 SQL           绑定参数    匹配的文件
+ *        like               LIKE ?               %a_b%       全部四个文件
+ *        like raw           LIKE ?               a_b         axb
+ *        contains           LIKE ? ESCAPE '['    %a[_b%      a_b.txt、log.a_b
+ *        starts with        LIKE ? ESCAPE '['    a[_b%       a_b.txt
+ *        ends with          LIKE ? ESCAPE '['    %a[_b       log.a_b
+ *
+ *     否定形式（如 not contains）生成 NOT LIKE，转义规则和绑定参数保持不变。
  *
  *  4: para 为查询条件项的参数值，para 将生成对应的问号占位符，且参数值会添加到 SqlPara 供 JDBC 使用
  *
@@ -65,7 +71,7 @@ import cn.aifei.enjoy.stat.Scope;
  *
  *  2: 搭配 where 字符串使用
  *        select * from girl where age > 18 #and(weight, '<', weight)
- * </pre>
+ * }</pre>
  */
 public class AndDirective extends Directive {
 
@@ -77,17 +83,8 @@ public class AndDirective extends Directive {
 
     @Override
     public void exec(Env env, Scope scope, Writer writer) {
-        SqlPara sqlPara = (SqlPara) scope.get(SqlKit.SQL_PARA_KEY);
-        if (sqlPara == null) {
-            throw new TemplateException("#and must be used with sql(String, Map) or sqlById(String, Map)", location);
-        }
-
-        boolean[] firstCondition = (boolean[]) scope.get(WhereDirective.FIRST_CONDITION_KEY);
-        if (firstCondition == null) {
-            // throw new TemplateException("#and 指令前方需要使用 #where 指令", location);
-            firstCondition = new boolean[]{false};  // 支持前方使用 where 字符串而非 #where 指令
-        }
-        condition.generate(scope, writer, firstCondition, sqlPara);
+        SqlContext ctx = SqlContext.require(scope, "#and", location);
+        condition.generate(scope, writer, ctx);
     }
 }
 

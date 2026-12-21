@@ -345,39 +345,52 @@ More examples:
 
 A uniform call structure makes it easier for models to reuse generated code and reduces structural inconsistencies.
 
-The `#where` and `#and` directives generate query conditions:
+#### Dynamic Query Conditions
+
+The `#where` and `#and` directives take the same arguments. This query filters files by name and size. The columns are `name` and `size_bytes`, and the corresponding keys in the parameter map are `q` and `minSize`.
 
 ```sql
-    // The where and and directives generate SQL only when the parameter is not null
-    select * from user #where(name, '=', name)
-
-    // Replaces the previous JFinal approach shown below
-    select * from user where 1 = 1 #if(name) and name = #para(name) #end
+SELECT * FROM files
+#where(name, 'contains', q)
+#and(size_bytes, '>=', minSize)
 ```
 
-The `#where` and `#and` directives turn dynamic SQL from template concatenation into structured expressions.
+`#where` starts a group of conditions. Aifei skips conditions whose value is `null` or an empty string. The first active condition generates `WHERE` and each subsequent one generates `AND`.
 
-For AI, this is a significant change:
+- With `q = "a_b"` and `minSize = 1024`, Aifei generates `WHERE name LIKE ? ESCAPE '[' AND size_bytes >= ?`.
+- With only `minSize = 1024`, `#and` generates `WHERE size_bytes >= ?`.
+- With neither parameter, Aifei generates `SELECT * FROM files`.
 
-- No need to generate branching structures (`if` / `end`)
-- No need to maintain template syntax consistency
-- Conditions follow a fixed, function-like structure
+This lets AI generate dynamic queries without writing an `#if` branch for each optional condition or adding `WHERE 1 = 1`. If the query already has a fixed `WHERE` clause, you can append `#and` directly.
 
-This significantly reduces generation complexity and the likelihood of errors.
+#### String Matching
 
-The `#where` and `#and` directives accept parameters in exactly the same way:
+- `like` and `like raw` preserve **SQL wildcards**. `%` matches zero or more characters and `_` matches one character. `like` adds `%` at both ends. `like raw` uses the full pattern as supplied.
+- `contains`, `starts with`, and `ends with` match a **literal** substring, prefix, or suffix. Pass the original text. Aifei automatically escapes `%`, `_`, and `[` as `[%`, `[_`, and `[[`, respectively.
 
-```sql
-    select ... #where(name, 'like', name) #and(age, '>', age)
-```
+Suppose the table contains four files named `axb`, `axb.txt`, `a_b.txt`, and `log.a_b`. Pass only `q = "a_b"` and change the operator in `#where` to see which files match.
 
-The `#orderBy` directive handles sorting:
+| Operator | Generated SQL | Bound value | Matching files |
+|---|---|---|---|
+| `like` | `LIKE ?` | `%a_b%` | All four files |
+| `like raw` | `LIKE ?` | `a_b` | `axb` |
+| `contains` | `LIKE ? ESCAPE '['` | `%a[_b%` | `a_b.txt`, `log.a_b` |
+| `starts with` | `LIKE ? ESCAPE '['` | `a[_b%` | `a_b.txt` |
+| `ends with` | `LIKE ? ESCAPE '['` | `%a[_b` | `log.a_b` |
+
+The negated forms of all five operators, such as `not contains`, generate `NOT LIKE` with the same escaping rules and bound values.
+
+Use `like raw` to control exactly where wildcards appear. For example, `#where(name, 'like raw', 'a_b.%')` matches `axb.txt` and `a_b.txt`.
+
+All these operators convert the input to a string before binding it. The database determines case sensitivity.
+
+#### Sorting with `#orderBy`
 
 ```
     // The frontend passes an orderBy variable
     {
        name: 'james',
-       orderBy: { field: 'updated', order: 'desc' }
+       orderBy: { field: 'created', order: 'desc' }
     }
 
     // The backend receives and uses the parameters
@@ -395,6 +408,39 @@ The `#orderBy` directive gives sorting a fixed pattern constrained by an allowli
 - No string concatenation is needed
 
 This improves security and lets AI generate sorting logic without constructing complex expressions, making code generation more consistent.
+
+#### SQL Directive Names and Case
+
+- For query conditions, you can write `#where` and `#and` as `#WHERE` and `#AND`.
+- For sorting, `#orderBy`, `#orderby`, and `#ORDERBY` all read the `orderBy` parameter by default.
+- For parameter binding, `#para`, `#p`, `#PARA`, and `#P` are equivalent.
+
+Directive names are case-sensitive. Unlisted spellings such as `#Where` are invalid.
+
+The second argument to `#where` and `#and` must be a string literal. Write the operator in all uppercase or all lowercase, with a single space between words and no leading or trailing spaces. For example, `'STARTS WITH'` and `'starts with'` are equivalent.
+
+Preserve the case of named parameters. For example, `#WHERE(name, 'STARTS WITH', q)` reads `q` from the map. Changing it to `Q` selects a different key.
+
+#### Binding and Reusing SQL Parameters
+
+`Db.sql` and `Db.sqlById` choose how to bind parameters based on the SQL body. In an external file, each `#sql` block is evaluated independently.
+
+- **Plain SQL** uses `?` placeholders and binds arguments in the order you pass them.
+- **Enjoy SQL** uses `#para(n)` for zero-based positional arguments or `#para(name)` for values in a map. The `#where` and `#and` directives bind their own condition values.
+
+```java
+Db.sql("select * from users where id = ?", 123).find();
+Db.sql("select * from users where id = #para(0) #and(state, '=', 1)", 123).find();
+Db.sql("select * from users where id = #para(id)", Kv.of("id", 123)).find();
+```
+
+Avoid handwritten `?` placeholders in templates, even when the only directive is `#if` or `#orderBy`. A template binds values in the order its directives emit placeholders. Skipped branches bind nothing. Even if all branches are skipped, Aifei never adds the original arguments back to the SQL.
+
+Each call to `sql` or `sqlById` tracks its own conditions and bound parameters. The input map must be non-null. Built-in SQL directives keep rendering state out of the map, so you can reuse it across queries or pass a read-only map when the template does not assign variables to it.
+
+`SqlKit` returns a `SqlPara` with the parameters needed for execution. The `isEnjoySql`, `setEnjoySql`, and `setParasIfNotEnjoySql` methods have been removed from `SqlPara`. Use `#para(n)` for positional arguments. Templates no longer expose `_PARA_ARRAY_`.
+
+The constants `SqlKit.PARA_ARRAY_KEY`, `SqlKit.SQL_PARA_KEY`, and `WhereDirective.FIRST_CONDITION_KEY` and the four-argument `Condition.generate` method have been removed.
 
 ### Transactions
 

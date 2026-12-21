@@ -357,39 +357,52 @@ Aifei 将查询统一为“SQL + 链式调用”的固定结构：
 
 统一的调用形式，使模型更容易复用生成结果，减少结构偏差。
 
-查询条件生成指令 #where 与 #and：
+#### 动态查询条件
 
-```
-    // where 指令与 and 指令只在参数不为 null 时生成 SQL
-    select * from user #where(name, '=', name)
+`#where` 和 `#and` 的参数用法相同。下面的查询按文件名和大小筛选文件。`name` 和 `size_bytes` 是数据库字段，`q` 和 `minSize` 是参数 Map 中的键。
 
-    // 完美替代以往 JFinal 用法
-    select * from user where 1 = 1 #if(name) and name = #para(name) #end
-```
-
-#where 与 #and 指令，将动态 SQL 从“模板拼接”转化为“结构化表达”。
-
-对于 AI 来说，这一变化非常关键：
-
-- 不再需要生成分支结构（if / end）
-- 不再需要维护模板语法一致性
-- 条件表达变为固定函数式结构
-
-从而显著降低生成复杂度，并减少出错概率。
-
-#where 与 #and 指令参数用法完全一样：
-
-```
-    select ... #where(name, 'like', name) #and(age, '>', age)
+```sql
+SELECT * FROM files
+#where(name, 'contains', q)
+#and(size_bytes, '>=', minSize)
 ```
 
-排序指令 #orderBy：
+`#where` 开始一组条件。参数值为 `null` 或空字符串时，跳过对应条件。首个生效的条件生成 `WHERE`，后续条件生成 `AND`。
+
+- 传入 `q = "a_b"`、`minSize = 1024` 时，生成 `WHERE name LIKE ? ESCAPE '[' AND size_bytes >= ?`。
+- 只传入 `minSize = 1024` 时，`#and` 生成 `WHERE size_bytes >= ?`。
+- 两个参数都不传时，生成 `SELECT * FROM files`。
+
+这样，AI 生成动态查询时，无需为每个可选条件编写 `#if` 分支，也无需用 `WHERE 1 = 1` 占位。已有固定的 `WHERE` 子句时，可以直接在后面使用 `#and`。
+
+#### 字符串匹配
+
+- `like` 和 `like raw` 保留 **SQL 通配符**。`%` 匹配零个或多个字符，`_` 匹配一个字符。`like` 在参数两端加 `%`，`like raw` 原样使用完整模式。
+- `contains`、`starts with` 和 `ends with` 按**字面量**分别匹配子串、前缀和后缀。直接传入原文即可，Aifei 会自动将 `%`、`_` 和 `[` 转义为 `[%`、`[_` 和 `[[`。
+
+假设有四个文件 `axb`、`axb.txt`、`a_b.txt` 和 `log.a_b`。只传入 `q = "a_b"`，替换上例中 `#where` 的操作符，就能看到区别。
+
+| 操作符 | 生成的 SQL | 绑定参数 | 匹配的文件 |
+|---|---|---|---|
+| `like` | `LIKE ?` | `%a_b%` | 全部四个文件 |
+| `like raw` | `LIKE ?` | `a_b` | `axb` |
+| `contains` | `LIKE ? ESCAPE '['` | `%a[_b%` | `a_b.txt`、`log.a_b` |
+| `starts with` | `LIKE ? ESCAPE '['` | `a[_b%` | `a_b.txt` |
+| `ends with` | `LIKE ? ESCAPE '['` | `%a[_b` | `log.a_b` |
+
+这五个操作符的否定形式（如 `not contains`）生成 `NOT LIKE`，转义规则和绑定参数保持不变。
+
+需要自行指定通配符的位置时，用 `like raw`。例如 `#where(name, 'like raw', 'a_b.%')` 匹配 `axb.txt` 和 `a_b.txt`。
+
+以上操作符都将参数值转换为字符串后绑定。大小写是否敏感由数据库决定。
+
+#### 排序指令 `#orderBy`
 
 ```
     // 前端传递 orderBy 变量
     {
        name: 'james',
-       orderBy: { field: 'updated', order: 'desc' }
+       orderBy: { field: 'created', order: 'desc' }
     }
 
     // 后端接收参数并使用
@@ -407,6 +420,39 @@ Aifei 将查询统一为“SQL + 链式调用”的固定结构：
 - 无需拼接字符串
 
 这不仅提升安全性，也使 AI 在生成排序逻辑时无需构造复杂表达，从而提升生成稳定性。
+
+#### SQL 指令的大小写
+
+- 查询条件指令 `#where` 和 `#and` 也可写成 `#WHERE` 和 `#AND`。
+- 排序指令 `#orderBy` 也可写成 `#orderby` 或 `#ORDERBY`，默认参数名都是 `orderBy`。
+- 绑定参数时，`#para`、`#p`、`#PARA` 和 `#P` 等价。
+
+指令名区分大小写，`#Where` 等未列出的写法无效。
+
+`#where` 和 `#and` 的第二个参数必须是字符串常量。操作符须全大写或全小写，单词之间用一个空格，首尾不留空格。例如 `'STARTS WITH'` 和 `'starts with'` 等价。
+
+命名参数须保留原来的大小写。例如 `#WHERE(name, 'STARTS WITH', q)` 读取 Map 中的 `q`，写成 `Q` 会读取另一个键。
+
+#### SQL 参数绑定与复用
+
+`Db.sql` 和 `Db.sqlById` 按 SQL 正文选择参数绑定方式。外部文件中的每个 `#sql` 块独立判断。
+
+- **纯 SQL** 用 `?`，按传入顺序绑定参数。
+- **Enjoy SQL** 用 `#para(n)` 引用从 0 开始的位置参数，或用 `#para(name)` 引用 Map 中的值。`#where` 和 `#and` 会自行绑定条件值。
+
+```java
+Db.sql("select * from users where id = ?", 123).find();
+Db.sql("select * from users where id = #para(0) #and(state, '=', 1)", 123).find();
+Db.sql("select * from users where id = #para(id)", Kv.of("id", 123)).find();
+```
+
+模板中不要手写 `?` 占位符，即使只用了 `#if` 或 `#orderBy`。模板按指令生成占位符的顺序绑定参数，跳过的分支不会绑定参数。即使所有分支都跳过，也不会把原始参数补回 SQL。
+
+每次调用 `sql` 或 `sqlById` 都独立记录查询条件和绑定参数。参数 Map 不能为 `null`，可以跨查询复用。内置 SQL 指令不会向 Map 写入渲染状态，模板无需写入变量时也可以传入只读 Map。
+
+`SqlKit` 返回的 `SqlPara` 已包含本次执行所需的绑定参数。`SqlPara` 的 `isEnjoySql`、`setEnjoySql` 和 `setParasIfNotEnjoySql` 方法已移除。位置参数通过 `#para(n)` 读取，模板中不再提供 `_PARA_ARRAY_`。
+
+原有的 `SqlKit.PARA_ARRAY_KEY`、`SqlKit.SQL_PARA_KEY`、`WhereDirective.FIRST_CONDITION_KEY` 和四参数 `Condition.generate` 已移除。
 
 ### 事务
 

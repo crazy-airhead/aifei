@@ -21,7 +21,8 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * where、and 子句中使用的操作符，支持以下操作符：
+ * #where 和 #and 指令的第二个参数支持以下操作符，大小写规则见 {@link #of(String)}。
+ * <pre>{@code
  *   =
  *   !=
  *   <>
@@ -37,14 +38,19 @@ import java.util.Map;
  *   is not null
  *   like
  *   not like
+ *   like raw
+ *   not like raw
  *   contains
- *   notContains
- *   startsWith
- *   endsWith
+ *   not contains
+ *   starts with
+ *   not starts with
+ *   ends with
+ *   not ends with
+ * }</pre>
  *
  * 其中 is null 与 is not null 操作符没有参数，其它操作符均只有 1 个参数。
  */
-public enum Operator {
+enum Operator {
 
     EQUAL("="),
     NOT_EQUAL("!="),
@@ -64,14 +70,22 @@ public enum Operator {
     IS_NULL("IS NULL"),
     IS_NOT_NULL("IS NOT NULL"),
 
-    LIKE("LIKE", LikeMode.BOTH),
-    NOT_LIKE("NOT LIKE", LikeMode.BOTH),
+    // SQL 模式匹配，保留参数中的通配符
+    LIKE("LIKE", "LIKE", LikeMode.LIKE),
+    NOT_LIKE("NOT LIKE", "NOT LIKE", LikeMode.LIKE),
 
-    // like 扩展操作符
-    CONTAINS("contains", "LIKE", LikeMode.BOTH),
-    NOT_CONTAINS("notContains", "NOT LIKE", LikeMode.BOTH),
-    STARTS_WITH("startsWith", "LIKE", LikeMode.RIGHT),
-    ENDS_WITH("endsWith", "LIKE", LikeMode.LEFT);
+    LIKE_RAW("LIKE RAW", "LIKE", LikeMode.LIKE_RAW),
+    NOT_LIKE_RAW("NOT LIKE RAW", "NOT LIKE", LikeMode.LIKE_RAW),
+
+    // 字面量匹配，自动转义参数中的通配符
+    CONTAINS("CONTAINS", "LIKE", LikeMode.CONTAINS),
+    NOT_CONTAINS("NOT CONTAINS", "NOT LIKE", LikeMode.CONTAINS),
+
+    STARTS_WITH("STARTS WITH", "LIKE", LikeMode.STARTS_WITH),
+    NOT_STARTS_WITH("NOT STARTS WITH", "NOT LIKE", LikeMode.STARTS_WITH),
+
+    ENDS_WITH("ENDS WITH", "LIKE", LikeMode.ENDS_WITH),
+    NOT_ENDS_WITH("NOT ENDS WITH", "NOT LIKE", LikeMode.ENDS_WITH);
 
     private final String key;
     private final String sql;
@@ -83,18 +97,14 @@ public enum Operator {
         Map<String, Operator> ret = new HashMap<>();
         for (Operator op : values()) {
             ret.put(op.key, op);
-            ret.put(op.key.toLowerCase(Locale.ROOT), op);
+            ret.put(op.key.toLowerCase(Locale.ROOT), op);   // 支持小写字符
         }
-        ret.put("<>", NOT_EQUAL);
+        ret.put("<>", NOT_EQUAL);                           // 支持 '!=' 等价操作符
         return ret;
     }
 
     Operator(String sql) {
-        this(sql, sql, LikeMode.NONE);
-    }
-
-    Operator(String sql, LikeMode likeMode) {
-        this(sql, sql, likeMode);
+        this(sql, sql, null);
     }
 
     Operator(String key, String sql, LikeMode likeMode) {
@@ -104,24 +114,20 @@ public enum Operator {
     }
 
     /**
-     * 参数 key 支持全大写与全小写字符，但不支持前后空格。
+     * 操作符支持全大写或全小写，单词之间用一个空格，首尾不能有空格。
+     * 另支持 {@code <>} 作为 {@code !=} 的别名。
      */
-    public static Operator of(String key) {
+    static Operator of(String key) {
         return cache.get(key);
     }
 
-    public String sql() {
+    String sql() {
         return sql;
     }
 
-    /**
-     * 对 like、not like、contains、notContains、startsWith、endsWith 参数值做包装
-     */
-    public Object toLikeValue(Object value) {
-        // if (value == null || likeMode == LikeMode.NONE) {
-        //     return value;
-        // }
-        return likeMode.wrap(value.toString());
+    // 非 LIKE 系列操作符返回 null
+    LikeMode likeMode() {
+        return likeMode;
     }
 
     @Override
@@ -129,32 +135,65 @@ public enum Operator {
         return sql;
     }
 
-    public enum LikeMode {
-        NONE {
-            @Override
-            public String wrap(String str) {
+    /** LIKE 与 NOT LIKE 共享匹配规则，由同一模式决定 SQL 占位符和绑定值 */
+    enum LikeMode {
+        LIKE        ("%", "%", false),
+        LIKE_RAW    ("",  "",  false),
+        CONTAINS    ("%", "%", true),
+        STARTS_WITH ("",  "%", true),
+        ENDS_WITH   ("%", "",  true);
+
+        // 选用 '[' 作为转义符，转义自身时也消除了 SQL Server 中 [a-z] 这类字符范围的含义
+        private static final char ESCAPE = '[';
+
+        private final String prefix;
+        private final String suffix;
+        private final boolean literal;
+
+        LikeMode(String prefix, String suffix, boolean literal) {
+            this.prefix = prefix;
+            this.suffix = suffix;
+            this.literal = literal;
+        }
+
+        String placeholder() {
+            return literal ? " ? ESCAPE '" + ESCAPE + "'" : " ?";
+        }
+
+        /**
+         * 统一调用 {@code value.toString()}，让 JDBC 按字符串绑定 LIKE 匹配模式，
+         * 避免不同驱动和数据库对非字符串参数的隐式转换差异。
+         * 例如，PostgreSQL 不会将整数参数隐式转换为文本进行 LIKE 匹配。
+         * 直接绑定原对象时，H2 可能无法将 {@code StringBuilder} 转为文本，
+         * SQLite JDBC 则可能将 {@code true} 绑定为 {@code 1}，改变匹配结果。
+         *
+         * <p>{@link #LIKE_RAW} 只跳过通配符转义和 {@code %} 拼接，仍需先转成字符串。
+         * 若参数已是字符串，{@link String#toString()} 直接返回原对象，不会复制字符串。
+         *
+         * @param value 条件值，调用方已跳过 {@code null} 和空字符串
+         * @return 用于 JDBC 参数绑定的 LIKE 匹配模式
+         */
+        String toLikeValue(Object value) {
+            String str = value.toString();
+            if (this == LIKE_RAW) {
                 return str;
             }
-        },
-        BOTH {
-            @Override
-            public String wrap(String str) {
-                return "%" + str + "%";
+            if (!literal) {
+                return prefix + str + suffix;
             }
-        },
-        LEFT {
-            @Override
-            public String wrap(String str) {
-                return "%" + str;
+
+            // 只转义输入内容，保留匹配模式添加的通配符
+            StringBuilder ret = new StringBuilder(str.length() + 8);
+            ret.append(prefix);
+            for (int i = 0; i < str.length(); i++) {
+                char c = str.charAt(i);
+                if (c == '%' || c == '_' || c == ESCAPE) {
+                    ret.append(ESCAPE);
+                }
+                ret.append(c);
             }
-        },
-        RIGHT {
-            @Override
-            public String wrap(String str) {
-                return str + "%";
-            }
-        };
-        public abstract String wrap(String str);
+            return ret.append(suffix).toString();
+        }
     }
 }
 

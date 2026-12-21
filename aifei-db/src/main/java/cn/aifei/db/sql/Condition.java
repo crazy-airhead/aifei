@@ -16,7 +16,7 @@
 
 package cn.aifei.db.sql;
 
-import cn.aifei.db.core.SqlPara;
+import cn.aifei.db.sql.Operator.LikeMode;
 import cn.aifei.enjoy.TemplateException;
 import cn.aifei.enjoy.expr.ast.Const;
 import cn.aifei.enjoy.expr.ast.Expr;
@@ -81,13 +81,13 @@ import java.util.List;
  *
  *     以上 field 为一个表达式而非字段名，最终生成了合法的 sql，可被正确执行。充分发挥想象力！
  *
- *  7: #where 指令在开始生成 sql 之前会先生成 "WHERE"，同理 #and 会先生成 "AND"。如果整个过程没有 sql 被生成
- *     将不会生成 "WHERE"、"AND"，确保在没有 where、and 子句被生成时 sql 仍然正确。
+ *  7: #where 开始一组条件，首个生效的条件生成 WHERE，后续条件生成 AND。
+ *     在手写的 WHERE 子句后直接使用 #and 时，生成 AND。
  *
  *
  * 二、Condition 是否生成 sql 的策略：
  *
- *  1: 需要参数值的操作符，如 =、!=、>、>= 等操作符，在参数值为 null 时不生成 sql。例如：
+ *  1: 需要参数值的操作符，如 =、!=、>、>= 等操作符，在参数值为 null 或空字符串时不生成 sql。例如：
  *        filter: {
  *           nickname: null,
  *           age: null
@@ -185,20 +185,28 @@ public class Condition {
         }
     }
 
-    public void generate(Scope scope, Writer writer, boolean[] firstCondition, SqlPara sqlPara) {
+    void generate(Scope scope, Writer writer, SqlContext ctx) {
         // IS NULL、IS NOT NULL 生成只与 field 存在有关，与 value 是否为 null 值无关
         // javascript 前端可以将值赋为 undefined 避免生成 sql
         if (operator == Operator.IS_NULL || operator == Operator.IS_NOT_NULL) {
             if (scope.exists(field)) {
-                generateConditionHead(writer, firstCondition);
+                generateConditionHead(writer, ctx);
                 // write(writer, " ");
             }
             return;
         }
 
-        // 其它所有操作符在 value 为 null 时不生成 sql
+        // 跳过整个条件，包括字面量匹配的 ESCAPE 子句
         Object value = para.eval(scope);
         if (value == null || (value instanceof String && ((String) value).isEmpty())) {
+            return;
+        }
+
+        LikeMode mode = operator.likeMode();
+        if (mode != null) {
+            generateConditionHead(writer, ctx);
+            write(writer, mode.placeholder());
+            ctx.sqlPara.addPara(mode.toLikeValue(value));
             return;
         }
 
@@ -210,41 +218,26 @@ public class Condition {
             case GREATER_OR_EQUAL:
             case LESS:
             case LESS_OR_EQUAL:
-                generateConditionHead(writer, firstCondition);
+                generateConditionHead(writer, ctx);
                 write(writer, " ?");
-                sqlPara.addPara(value);
-                break;
-            case LIKE:
-            case NOT_LIKE:
-            case CONTAINS:
-            case NOT_CONTAINS:
-            case STARTS_WITH:
-            case ENDS_WITH:
-                generateConditionHead(writer, firstCondition);
-                write(writer, " ?");
-                Object likeValue = operator.toLikeValue(value);
-                sqlPara.addPara(likeValue);
+                ctx.sqlPara.addPara(value);
                 break;
             case IN:
             case NOT_IN:
-                generateInOrNotIn(writer, firstCondition, sqlPara, toInValueList(value));
+                generateInOrNotIn(writer, ctx, toInValueList(value));
                 break;
             case BETWEEN:
             case NOT_BETWEEN:
-                generateBetweenOrNotBetween(writer, firstCondition, sqlPara, toBetweenValueList(value));
+                generateBetweenOrNotBetween(writer, ctx, toBetweenValueList(value));
                 break;
             default:
                 throw new TemplateException("Unsupported operator: " + operator.sql(), location);
         }
     }
 
-    void generateConditionHead(Writer writer, boolean[] firstCondition) {
-        if (firstCondition[0]) {
-            firstCondition[0] = false;
-            write(writer, "WHERE ");
-        } else {
-            write(writer, "AND ");
-        }
+    void generateConditionHead(Writer writer, SqlContext ctx) {
+        write(writer, ctx.firstCondition ? "WHERE " : "AND ");
+        ctx.firstCondition = false;
         write(writer, field);
         write(writer, " ");
         write(writer, operator.sql());
@@ -303,9 +296,9 @@ public class Condition {
         return Collections.emptyList();
     }
 
-    void generateInOrNotIn(Writer writer, boolean[] firstCondition, SqlPara sqlPara, List<?> list) {
+    void generateInOrNotIn(Writer writer, SqlContext ctx, List<?> list) {
         if (!list.isEmpty()) {
-            generateConditionHead(writer, firstCondition);
+            generateConditionHead(writer, ctx);
             write(writer, "(");
             boolean first = true;
             for (Object item : list) {
@@ -315,14 +308,14 @@ public class Condition {
                 } else {
                     write(writer, ", ?");
                 }
-                sqlPara.addPara(item);
+                ctx.sqlPara.addPara(item);
             }
             write(writer, ")");
         }
     }
 
     // BETWEEN、NOT BETWEEN 要求参数为长度等于 2 的数组或 Collection，且两个元素都不为 null 时才生成 SQL
-    void generateBetweenOrNotBetween(Writer writer, boolean[] firstCondition, SqlPara sqlPara, List<?> list) {
+    void generateBetweenOrNotBetween(Writer writer, SqlContext ctx, List<?> list) {
         if (list.size() != 2) {
             throw new TemplateException(operator.sql() + " requires exactly 2 arguments, but got: " + list.size(), location);
         }
@@ -330,10 +323,10 @@ public class Condition {
         Object start = list.get(0);
         Object end = list.get(1);
         if (start != null && end != null) {
-            generateConditionHead(writer, firstCondition);
+            generateConditionHead(writer, ctx);
             write(writer, " ? AND ?");
-            sqlPara.addPara(start);
-            sqlPara.addPara(end);
+            ctx.sqlPara.addPara(start);
+            ctx.sqlPara.addPara(end);
         }
     }
 }
