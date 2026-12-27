@@ -157,7 +157,8 @@ do_release() {
         [ "$answer" = "yes" ] || die "已取消（deployment 保留在 Portal，可稍后手动发布或用 drop 丢弃）"
     fi
 
-    info "发布中（POST /deployment/$dep_id）"
+    # 注意: $dep_id 后不能直接跟全角字符，UTF-8 locale 下 bash 会把多字节字节并入变量名
+    info "发布中（POST /deployment/${dep_id}）"
     local code
     code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H @"$HDR_FILE" --max-time 60 "$API_BASE/deployment/$dep_id")
     [ "$code" = "204" ] || die "发布请求失败，HTTP $code"
