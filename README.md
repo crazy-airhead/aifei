@@ -151,6 +151,8 @@ public class AppConfig implements AifeiConfig<In, Out> {
 }
 ```
 
+上传和下载目录默认为 `appHome/upload` 和 `appHome/download`。通过 `settings.setUploadPath(...)` 和 `settings.setDownloadPath(...)` 配置时，相对路径基于应用根目录 `appHome` 解析，绝对路径直接使用。
+
 ### 启动
 
 main 方法中调用 Aifei.start(...) 即可启动：
@@ -215,7 +217,7 @@ public class UserService {
 }
 ```
 
-在 Web 场景下，以上代码可通过访问 `/user?id=...` 直接调用。
+在 Web 场景下，以上代码可通过访问 `/user/getById?id=...` 直接调用。
 
 注：Aifei 是通用服务端框架，不限定于 Web 系统，Web 只是应用场景之一。
 

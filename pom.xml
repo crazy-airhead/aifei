@@ -6,8 +6,7 @@
 
     <groupId>io.github.crazy-airhead</groupId>
     <artifactId>aifei-parent</artifactId>
-    <version>${revision}</version>
-    <packaging>pom</packaging>
+    <version>${revision}</version>    <packaging>pom</packaging>
 
     <name>aifei-parent</name>
     <description>Aifei is the world's first AI coding framework</description>
@@ -57,7 +56,7 @@
 
     <properties>
         <!-- 项目版本号唯一声明处：升级版本只改这一行 -->
-        <revision>1.1.2</revision>
+        <revision>1.1.3</revision>
 
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>

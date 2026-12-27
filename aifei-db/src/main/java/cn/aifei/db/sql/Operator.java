@@ -143,7 +143,7 @@ enum Operator {
         STARTS_WITH ("",  "%", true),
         ENDS_WITH   ("%", "",  true);
 
-        // 选用 '[' 作为转义符，转义自身时也消除了 SQL Server 中 [a-z] 这类字符范围的含义
+        // SQL Server 需转义 '['，而 Oracle 仅允许转义 '%'、'_' 和转义符自身，用 '[' 可同时满足
         private static final char ESCAPE = '[';
 
         private final String prefix;
