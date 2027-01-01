@@ -45,6 +45,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -81,6 +82,7 @@ public class TransactionExecutorTest {
             assertTrue(tx.canCommit());
             assertTrue(fixture.config.getTransactionKit().isInTransaction());
             assertSame(fixture.connectionProxy, tx.getConnection());
+            assertEquals(Connection.TRANSACTION_REPEATABLE_READ, fixture.connection.isolation);
             assertSame(fixture.connectionProxy, fixture.config.getConnection());
             return "committed";
         });
@@ -107,22 +109,24 @@ public class TransactionExecutorTest {
     public void explicitRollbackIsStickyAndSkipsBeforeCommitCallback() {
         Fixture fixture = fixture();
         AtomicBoolean beforeCommitInvoked = new AtomicBoolean();
-        AtomicBoolean commitSuccessInvoked = new AtomicBoolean();
+        AtomicInteger rollbackCallbacks = new AtomicInteger();
         fixture.config.setOnBeforeTransactionCommit((tx, value) -> beforeCommitInvoked.set(true));
 
         String result = fixture.executor.execute(fixture.config, Isolation.REPEATABLE_READ, tx -> {
-            tx.onCommitSuccess(() -> commitSuccessInvoked.set(true));
+            tx.onCommitSuccess(() -> fail("Callback must not run after rollback"));
+            tx.onRollbackSuccess(rollbackCallbacks::incrementAndGet);
             assertFalse(tx.rollbackIf(false));
             assertTrue(tx.canCommit());
             assertTrue(tx.rollbackIf(true));
             assertFalse(tx.canCommit());
             tx.rollback();
+            assertEquals(0, rollbackCallbacks.get());
             return "rolled-back";
         });
 
         assertEquals("rolled-back", result);
         assertFalse(beforeCommitInvoked.get());
-        assertFalse(commitSuccessInvoked.get());
+        assertEquals(1, rollbackCallbacks.get());
         assertEquals(0, fixture.connection.commitCount);
         assertEquals(1, fixture.connection.rollbackCount);
         assertFalse(fixture.config.getTransactionKit().isInTransaction());
@@ -159,6 +163,7 @@ public class TransactionExecutorTest {
         });
 
         String result = fixture.executor.execute(fixture.config, Isolation.READ_COMMITTED, outer -> {
+            outer.onRollbackSuccess(() -> values.add("rollback"));
             String innerResult = fixture.executor.execute(
                     fixture.config, Isolation.READ_COMMITTED, inner -> "inner");
             assertEquals("inner", innerResult);
@@ -166,13 +171,13 @@ public class TransactionExecutorTest {
         });
 
         assertEquals("outer", result);
-        assertEquals(Arrays.asList("inner", "outer"), values);
+        assertEquals(Arrays.asList("inner", "outer", "rollback"), values);
         assertEquals(0, fixture.connection.commitCount);
         assertEquals(1, fixture.connection.rollbackCount);
     }
 
     @Test
-    public void nestedTransactionsShareConnectionOnlyUpgradeIsolationAndRestoreOriginalValue() {
+    public void equalOrLowerNestedIsolationKeepsOuterIsolationAndConnection() {
         Fixture fixture = fixture();
         fixture.connection.isolation = Connection.TRANSACTION_READ_COMMITTED;
 
@@ -181,9 +186,15 @@ public class TransactionExecutorTest {
             fixture.executor.execute(fixture.config, Isolation.READ_UNCOMMITTED, inner -> {
                 assertSame(outer, inner);
                 assertSame(fixture.connectionProxy, inner.getConnection());
+                assertEquals(Connection.TRANSACTION_READ_COMMITTED, fixture.connection.isolation);
                 return null;
             });
-            fixture.executor.execute(fixture.config, Isolation.SERIALIZABLE, inner -> null);
+            fixture.executor.execute(fixture.config, Isolation.READ_COMMITTED, inner -> {
+                assertSame(outer, inner);
+                assertEquals(Connection.TRANSACTION_READ_COMMITTED, fixture.connection.isolation);
+                return null;
+            });
+            assertEquals(Connection.TRANSACTION_READ_COMMITTED, fixture.connection.isolation);
             return null;
         });
 
@@ -191,7 +202,37 @@ public class TransactionExecutorTest {
         assertEquals(1, fixture.connection.commitCount);
         assertEquals(0, fixture.connection.rollbackCount);
         assertEquals(Connection.TRANSACTION_READ_COMMITTED, fixture.connection.isolation);
-        assertEquals(Arrays.asList(8, 2), fixture.connection.isolationChanges);
+        assertTrue(fixture.connection.isolationChanges.isEmpty());
+    }
+
+    @Test
+    public void higherNestedIsolationMarksOuterForRollbackEvenWhenCaught() {
+        Fixture fixture = fixture();
+        fixture.config.setOnBeforeTransactionCommit((tx, value) -> fail("Cannot commit after isolation conflict"));
+
+        String result = fixture.executor.execute(fixture.config, Isolation.REPEATABLE_READ, outer -> {
+            outer.onCommitSuccess(() -> fail("Callback must not run after rollback"));
+            try {
+                fixture.executor.execute(fixture.config, Isolation.SERIALIZABLE, inner -> {
+                    fail("Nested atom must not run");
+                    return null;
+                });
+                fail("AifeiDbException expected");
+            } catch (AifeiDbException actual) {
+                assertTrue(actual.getMessage().contains("REPEATABLE_READ"));
+                assertTrue(actual.getMessage().contains("SERIALIZABLE"));
+            }
+            assertFalse(outer.canCommit());
+            assertEquals(Connection.TRANSACTION_REPEATABLE_READ, fixture.connection.isolation);
+            assertEquals(0, fixture.connection.rollbackCount);
+            return "continued";
+        });
+
+        assertEquals("continued", result);
+        assertEquals(1, fixture.connection.rollbackCount);
+        assertEquals(0, fixture.connection.commitCount);
+        assertTrue(fixture.connection.isolationChanges.isEmpty());
+        assertFalse(fixture.config.getTransactionKit().isInTransaction());
     }
 
     @Test
@@ -231,6 +272,7 @@ public class TransactionExecutorTest {
                 return "fallback";
             });
             return fixture.executor.execute(fixture.config, Isolation.REPEATABLE_READ, inner -> {
+                inner.onRollbackSuccess(() -> callbacks.add("rollback"));
                 inner.onException(exception -> {
                     callbacks.add("inner");
                     assertSame(expected, exception);
@@ -241,7 +283,7 @@ public class TransactionExecutorTest {
         });
 
         assertEquals("fallback", result);
-        assertEquals(Arrays.asList("inner", "outer"), callbacks);
+        assertEquals(Arrays.asList("inner", "outer", "rollback"), callbacks);
         assertEquals(1, fixture.connection.rollbackCount);
         assertEquals(0, fixture.connection.commitCount);
     }
@@ -289,9 +331,11 @@ public class TransactionExecutorTest {
     public void errorRollsBackAndKeepsIdentity() {
         Fixture fixture = fixture();
         AssertionError expected = new AssertionError("atom");
+        AtomicBoolean rollbackInvoked = new AtomicBoolean();
 
         try {
             fixture.executor.execute(fixture.config, Isolation.REPEATABLE_READ, tx -> {
+                tx.onRollbackSuccess(() -> rollbackInvoked.set(true));
                 throw expected;
             });
             fail("error expected");
@@ -299,6 +343,7 @@ public class TransactionExecutorTest {
             assertSame(expected, actual);
         }
 
+        assertTrue(rollbackInvoked.get());
         assertEquals(1, fixture.connection.rollbackCount);
         assertTrue(fixture.connection.autoCommit);
         assertEquals(1, fixture.connection.closeCount);
@@ -579,6 +624,7 @@ public class TransactionExecutorTest {
 
         String result = fixture.executor.execute(fixture.config, Isolation.REPEATABLE_READ, tx -> {
             tx.onCommitSuccess(() -> commitSuccessInvoked.set(true));
+            tx.onRollbackSuccess(() -> fail("Commit outcome is unknown"));
             tx.onException(exception -> {
                 callbackArgument.set(exception);
                 return "fallback";
@@ -609,6 +655,7 @@ public class TransactionExecutorTest {
         });
 
         String result = fixture.executor.execute(fixture.config, Isolation.REPEATABLE_READ, tx -> {
+            tx.onRollbackSuccess(() -> fail("Rollback failed"));
             throw atomFailure;
         });
 
@@ -636,6 +683,7 @@ public class TransactionExecutorTest {
         });
 
         String result = fixture.executor.execute(fixture.config, Isolation.REPEATABLE_READ, tx -> {
+            tx.onRollbackSuccess(() -> fail("Rollback failed"));
             tx.rollback();
             return "unused";
         });
@@ -675,11 +723,63 @@ public class TransactionExecutorTest {
     }
 
     @Test
+    public void nestedRollbackCallbacksRunInReverseOrderAfterOuterCleanup() {
+        Fixture fixture = fixture();
+        List<String> callbacks = new ArrayList<>();
+
+        String result = fixture.executor.execute(fixture.config, Isolation.REPEATABLE_READ, outer -> {
+            outer.onRollbackSuccess(() -> callbacks.add("first"));
+            fixture.executor.execute(fixture.config, Isolation.REPEATABLE_READ, inner -> {
+                inner.onRollbackSuccess(() -> {
+                    callbacks.add("second");
+                    throw new RuntimeException("ignored");
+                });
+                return new Decision(true);
+            });
+            assertTrue(callbacks.isEmpty());
+            assertFalse(outer.canCommit());
+            outer.onRollbackSuccess(() -> {
+                assertEquals(1, fixture.connection.rollbackCount);
+                assertTrue(fixture.connection.autoCommit);
+                assertEquals(1, fixture.connection.closeCount);
+                assertFalse(fixture.config.getTransactionKit().isInTransaction());
+                callbacks.add("third");
+            });
+            outer.onRollbackSuccess(null);
+            return "result";
+        });
+
+        assertEquals("result", result);
+        assertEquals(Arrays.asList("third", "second", "first"), callbacks);
+    }
+
+    @Test
+    public void rollbackSuccessCallbackErrorPropagatesAfterCleanup() {
+        Fixture fixture = fixture();
+        AssertionError expected = new AssertionError("callback");
+
+        AssertionError actual = assertThrows(AssertionError.class, () ->
+                fixture.executor.execute(fixture.config, Isolation.REPEATABLE_READ, tx -> {
+                    tx.onRollbackSuccess(() -> {
+                        throw expected;
+                    });
+                    tx.rollback();
+                    return null;
+                }));
+
+        assertSame(expected, actual);
+        assertEquals(1, fixture.connection.rollbackCount);
+        assertEquals(1, fixture.connection.closeCount);
+        assertFalse(fixture.config.getTransactionKit().isInTransaction());
+    }
+
+    @Test
     public void commitSuccessCallbacksRunAfterCleanupInReverseOrderAndIgnoreExceptions() {
         Fixture fixture = fixture();
         List<String> callbacks = new ArrayList<>();
 
         String result = fixture.executor.execute(fixture.config, Isolation.REPEATABLE_READ, tx -> {
+            tx.onRollbackSuccess(() -> fail("Callback must not run after commit"));
             tx.onCommitSuccess(() -> {
                 callbacks.add("first");
                 assertTrue(fixture.connection.autoCommit);
@@ -749,13 +849,14 @@ public class TransactionExecutorTest {
     }
 
     @Test
-    public void commitSuccessCallbackIsNotRunForBusinessException() {
+    public void businessExceptionRunsOnlyRollbackSuccessCallback() {
         Fixture fixture = fixture();
         AtomicBoolean callbackInvoked = new AtomicBoolean();
 
         try {
             fixture.executor.execute(fixture.config, Isolation.REPEATABLE_READ, tx -> {
-                tx.onCommitSuccess(() -> callbackInvoked.set(true));
+                tx.onCommitSuccess(() -> fail("Callback must not run after rollback"));
+                tx.onRollbackSuccess(() -> callbackInvoked.set(true));
                 throw new Exception("atom");
             });
             fail("AifeiDbException expected");
@@ -763,7 +864,7 @@ public class TransactionExecutorTest {
             assertEquals("atom", expected.getCause().getMessage());
         }
 
-        assertFalse(callbackInvoked.get());
+        assertTrue(callbackInvoked.get());
         assertEquals(0, fixture.connection.commitCount);
         assertEquals(1, fixture.connection.rollbackCount);
     }
@@ -792,26 +893,24 @@ public class TransactionExecutorTest {
     }
 
     @Test
-    public void appliedThenFailedNestedIsolationUpgradeIsRestoredAtTransactionEnd() {
+    public void partiallyAppliedIsolationIsRestoredWhenBeginFails() {
         Fixture fixture = fixture();
         fixture.connection.isolation = Connection.TRANSACTION_REPEATABLE_READ;
         fixture.connection.setIsolationFailureValue = Connection.TRANSACTION_SERIALIZABLE;
         fixture.connection.setIsolationFailure = new SQLException("setTransactionIsolation");
         fixture.connection.applyIsolationBeforeFailure = true;
 
-        String result = fixture.executor.execute(fixture.config, Isolation.REPEATABLE_READ, outer -> {
-            try {
-                fixture.executor.execute(fixture.config, Isolation.SERIALIZABLE, inner -> "unused");
-                fail("AifeiDbException expected");
-            } catch (AifeiDbException actual) {
-                assertSame(fixture.connection.setIsolationFailure, actual.getCause());
-            }
-            assertFalse(outer.canCommit());
-            return "continued";
-        });
+        try {
+            fixture.executor.execute(fixture.config, Isolation.SERIALIZABLE, tx -> {
+                fail("Atom must not run when begin fails");
+                return null;
+            });
+            fail("AifeiDbException expected");
+        } catch (AifeiDbException actual) {
+            assertSame(fixture.connection.setIsolationFailure, actual.getCause());
+        }
 
-        assertEquals("continued", result);
-        assertEquals(1, fixture.connection.rollbackCount);
+        assertEquals(0, fixture.connection.rollbackCount);
         assertEquals(0, fixture.connection.commitCount);
         assertEquals(Arrays.asList(8, 4), fixture.connection.isolationChanges);
         assertEquals(Connection.TRANSACTION_REPEATABLE_READ, fixture.connection.isolation);

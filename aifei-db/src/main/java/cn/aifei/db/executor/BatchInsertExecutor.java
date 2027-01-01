@@ -98,7 +98,7 @@ public class BatchInsertExecutor {
                 int batchBegin = 0;
                 int count = 0;
                 int rowListSize = rowList.size();
-                int batchSize = batch.batchSize() != null ? batch.batchSize() : rowListSize;
+                int batchSize = batch.batchSize();
                 for (int i = 0; i < rowListSize; i++) {
                     sqlPara = dialect.insert(rowList.get(i));
 
@@ -110,9 +110,6 @@ public class BatchInsertExecutor {
                         sqlPrinter.startTiming(sqlPara);
 
                         int[] updateCounts = preparedStatement.executeBatch();
-                        if (batch.commitOnBatchSize()) {
-                            connection.commit();
-                        }
                         batchResult.addUpdateCounts(updateCounts);
 
                         // 每个插入/更新操作影响的数据行数存放到 row 对象中

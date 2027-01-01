@@ -468,6 +468,25 @@ Db.sql("select * from users where id = #para(id)", Kv.of("id", 123)).find();
     });
 ```
 
+`Db.transaction(atom)` 在开启最外层事务时使用配置的默认隔离级别，也可以用 `Db.transaction(Isolation.READ_COMMITTED, atom)` 显式指定。两种写法都支持以下回调。
+
+- `tx.onCommitSuccess(...)` 在最外层事务提交成功后执行，例如使缓存失效。
+- `tx.onRollbackSuccess(...)` 在最外层事务未尝试提交且回滚成功后执行，例如删除本次上传的文件。若 `commit()` 抛出异常，即使随后 `rollback()` 正常返回，提交结果仍不确定，两种回调都不会执行。
+
+各层注册的回调由最外层事务统一管理。连接和 `ThreadLocal` 清理后，符合条件的回调按注册顺序的逆序执行。
+
+同一线程、同一 `DbConfig` 下的嵌套调用共用一个事务，隔离级别由最外层事务确定，整个事务期间保持不变。
+
+- 内层未指定隔离级别时，直接继承外层的隔离级别，即使配置的默认级别更高也一样。
+- 内层显式指定的隔离级别是最低要求。外层级别相同或更高时，内层按外层级别执行。
+- 内层要求更高级别时，框架在执行内层业务前抛出 `AifeiDbException`，并将整个事务标记为回滚。即使外层捕获异常，事务也无法提交。
+
+嵌套事务不再提升隔离级别。原先依赖自动提升的业务，请在最外层事务开始时指定满足所有内层要求的隔离级别。
+
+如果重写了 `TransactionExecutor.execute`，请处理 `isolation` 为 `null` 的情况。这表示调用方通过 `Db.transaction(atom)` 等方式省略了隔离级别。显式调用 `Db.transaction(null, atom)` 仍会抛出 `IllegalArgumentException`。
+
+直接构造 `Transaction` 的代码需将第二个参数从 `int` 改为 `Isolation` 并重新编译。
+
 ### 批量操作
 
 Aifei 的批量操作支持 Row / Model 参数名、参数数量都不相同的场景，完美解决 JFinal 遗留问题：
@@ -497,6 +516,25 @@ Aifei 的批量操作支持参数结构不一致的场景。
 从而避免生成复杂度随数据结构增长而急剧上升。
 
 批量操作在 Excel 导入等场景下是刚需，该功能相对 JFinal 有极大提升。
+
+批量操作默认每次调用 JDBC `executeBatch()` 最多执行 1000 条语句。Row 插入和更新按表和字段分组，每组独立分批。所有批次由最外层事务统一提交或回滚。
+
+可通过 `Db.batch().batchSize(500).insert(rows)` 自定义每批大小。
+
+**兼容性说明**
+
+`Batch.batchSize()` 的返回类型由 `Integer` 改为 `int`，未显式设置时返回 `1000`。`batchSize(int)` 的签名不变。
+
+- 该返回类型变更破坏了二进制兼容性。调用无参 `batchSize()` 的代码需移除对返回值的判空逻辑并重新编译，否则运行时可能抛出 `NoSuchMethodError`。
+- 重写 `batchSize()` 的 `Batch` 子类需将返回类型改为 `int` 并返回正整数。
+
+已移除 `Batch.commitOnBatchSize` 的读写方法。原有调用方需移除相关调用并重新编译。若要每 1000 条独立提交，可在外层事务之外分段调用批量插入。
+
+```java
+for (int i = 0; i < rows.size(); i += 1000) {
+    Db.batchInsert(rows.subList(i, Math.min(i + 1000, rows.size())));
+}
+```
 
 ### 完整性
 

@@ -39,7 +39,7 @@ import java.util.function.Function;
  *      所以，禁止提供任何可供用户调用的 commit、commitIf 这类事务提交方法或者其它 commit 触发机制，
  *      即用户可控的是回滚，不存在任何回滚因素才隐式提交。
  *
- * 3: Transaction 该类内部不能 try catch 异常（onCommitSuccess 机制除外），必须将异常抛给
+ * 3: Transaction 该类内部不能 try catch 异常（提交、回滚成功后的回调除外），必须将异常抛给
  *    TransactionExecutor 统一进行事务流程控制，以免扰乱事务流程
  * </pre>
  */
@@ -56,8 +56,8 @@ public class Transaction<R> {
     // 独立于生命周期状态的单向回滚决策标记，只允许从 false 变为 true
     private boolean rollbackOnly = false;
 
-    // 当前事务要求的隔离级别，嵌套事务可能提升该值
-    private int currentIsolation;
+    // 隔离级别由最外层事务确定，整个事务期间保持不变
+    private final Isolation isolation;
 
     // 开始事务前的连接状态，用于 end() 恢复
     private Integer originalIsolation;
@@ -72,19 +72,25 @@ public class Transaction<R> {
     // 事务提交成功后的回调。不提供 onBeforeCommit 回调，提交前的代码（包括回滚事务）可直接写在事务中，无需该回调
     private List<Runnable> onCommitSuccessList;
 
-    public Transaction(Connection connection, int isolation) {
+    // 事务回滚成功后的回调
+    private List<Runnable> onRollbackSuccessList;
+
+    public Transaction(Connection connection, Isolation isolation) {
         if (connection == null) {
             throw new IllegalArgumentException("connection can not be null.");
         }
+        if (isolation == null) {
+            throw new IllegalArgumentException("isolation can not be null.");
+        }
         this.connection = connection;
-        this.currentIsolation = isolation;
+        this.isolation = isolation;
     }
 
     /**
      * 获取当前事务 Connection
      *
      * <p>
-     * 业务代码不得直接调用 Connection 的 commit、rollback、setAutoCommit 等事务控制方法，
+     * 业务代码不得直接调用 Connection 的 commit、rollback、setAutoCommit、setTransactionIsolation 等事务控制方法，
      * 否则会绕过 Transaction 的状态管理。
      */
     public Connection getConnection() {
@@ -107,8 +113,8 @@ public class Transaction<R> {
         originalIsolation = connection.getTransactionIsolation();
 
         // 比较运算符使用 != 而非 < ，用于支持隔离级别降级
-        if (originalIsolation != currentIsolation) {
-            connection.setTransactionIsolation(currentIsolation);
+        if (originalIsolation != isolation.level) {
+            connection.setTransactionIsolation(isolation.level);
         }
 
         originalAutoCommit = connection.getAutoCommit();
@@ -117,19 +123,18 @@ public class Transaction<R> {
     }
 
     /**
-     * 为嵌套事务设置隔离级别
+     * 校验当前事务的隔离级别能否满足嵌套事务的最低要求。
      * <p>
-     * 注意：本方法仅允许嵌套事务使用
+     * 事务执行期间调用 setTransactionIsolation 可能导致隐式提交，因此嵌套事务只校验隔离级别。
      */
-    void setIsolationForNestedTransaction(int isolation) throws SQLException {
+    void checkIsolationForNestedTransaction(Isolation requiredIsolation) {
         if (state != State.ACTIVE) {
             return;
         }
 
-        // 比较运算符使用 < 而非 != ，嵌套事务隔离级别 "不允许" 降级
-        if (this.currentIsolation < isolation) {
-            this.currentIsolation = isolation;
-            connection.setTransactionIsolation(isolation);
+        if (isolation.level < requiredIsolation.level) {
+            throw new AifeiDbException("Nested transaction requires isolation level " + requiredIsolation
+                    + " but the outer transaction uses " + isolation + ".");
         }
     }
 
@@ -190,14 +195,16 @@ public class Transaction<R> {
      * 立即回滚事务。仅供框架内部使用
      */
     void rollbackImmediately() throws SQLException {
-        // 回滚用于异常清理，必须保持幂等：
-        // NEW 尚未确认开启；ROLLING_BACK 不得重试；
-        // COMMITTED、ROLLED_BACK 已完成，以上状态均静默返回。
-        // COMMITTING 表示提交失败或结果未确认，仍需尝试回滚。
+        // rollback() 抛出异常时，TransactionExecutor 可能再次调用本方法，因此必须保持幂等。
+        // NEW 尚未确认开启，ROLLING_BACK 不得重试，均静默返回。
+        // COMMITTED、ROLLED_BACK、COMMIT_UNKNOWN 均为终态，也静默返回。
+        // COMMITTING 表示 commit() 未正常返回，仍需尝试回滚。
+        // 此时即使 rollback() 正常返回，原提交结果仍未知（COMMIT_UNKNOWN），不能触发回滚成功回调。
         if (state == State.ACTIVE || state == State.COMMITTING) {
+            boolean wasCommitting = state == State.COMMITTING;
             state = State.ROLLING_BACK;
             connection.rollback();
-            state = State.ROLLED_BACK;
+            state = wasCommitting ? State.COMMIT_UNKNOWN : State.ROLLED_BACK;
         }
     }
 
@@ -208,10 +215,10 @@ public class Transaction<R> {
      * 注意：结束事务 setAutoCommit 必须在 setTransactionIsolation 之前调用
      */
     void end() throws SQLException {
-        // 仅在事务尚未成功开启，或已经确认提交/回滚后恢复连接状态。
+        // 仅在事务尚未成功开启，或 JDBC commit()/rollback() 正常返回后恢复连接状态。
         // 未决事务中改变 autoCommit，JDBC 规定可能直接提交当前事务；
         // 未决事务中改变 transactionIsolation 的行为由驱动定义，也允许提交当前事务。
-        if (state != State.NEW && state != State.COMMITTED && state != State.ROLLED_BACK) {
+        if (state != State.NEW && state != State.COMMITTED && state != State.ROLLED_BACK && state != State.COMMIT_UNKNOWN) {
             return;
         }
 
@@ -221,7 +228,7 @@ public class Transaction<R> {
         }
 
         // 恢复为 originalIsolation
-        if (originalIsolation != null && originalIsolation != currentIsolation) {
+        if (originalIsolation != null && originalIsolation != isolation.level) {
             connection.setTransactionIsolation(originalIsolation);
         }
     }
@@ -301,19 +308,46 @@ public class Transaction<R> {
     }
 
     /**
-     * 执行事务提交成功回调。仅供框架内部使用。
+     * 注册事务回滚成功后的回调。仅当最外层事务未尝试提交且回滚成功时执行。
+     * 若 commit() 抛出异常，即使随后 rollback() 正常返回，提交结果仍不确定，跳过回调。
+     * 嵌套事务共享回调列表，在连接关闭和 ThreadLocal 清理后，按注册顺序的逆序执行。
      * 回调抛出的 Exception 仅记录日志，Error 仍向外抛出。
+     *
+     * <p>例如，事务回滚后删除本次上传的文件：
+     * <pre>{@code
+     * Db.transaction(tx -> {
+     *     String key = storage.upload(file);
+     *     tx.onRollbackSuccess(() -> storage.delete(key));
+     *     return Db.insert(Row.of("attachment").set("file_key", key));
+     * });
+     * }</pre>
      */
-    void executeOnCommitSuccess() {
-        // 仅事务提交成功才回调，回滚事务以及异常场景不发生回调
-        if (state != State.COMMITTED || onCommitSuccessList == null) {
+    public void onRollbackSuccess(Runnable onRollbackSuccess) {
+        if (onRollbackSuccess != null) {
+            if (onRollbackSuccessList == null) {
+                onRollbackSuccessList = new ArrayList<>(3);
+            }
+            onRollbackSuccessList.add(onRollbackSuccess);
+        }
+    }
+
+    void executeCompletionCallbacks() {
+        if (state == State.COMMITTED) {
+            executeCallbacks(onCommitSuccessList);
+        } else if (state == State.ROLLED_BACK) {
+            executeCallbacks(onRollbackSuccessList);
+        }
+    }
+
+    private static void executeCallbacks(List<Runnable> callbacks) {
+        if (callbacks == null) {
             return;
         }
 
         // 回调按注册顺序的逆序执行（后注册的先执行）
-        for (int i = onCommitSuccessList.size() - 1; i >= 0; i--) {
+        for (int i = callbacks.size() - 1; i >= 0; i--) {
             try {
-                onCommitSuccessList.get(i).run();
+                callbacks.get(i).run();
             } catch (Exception e) {
                 log.error(e.getMessage(), e);   // 未抛出的异常做日志
             }
@@ -332,7 +366,7 @@ public class Transaction<R> {
      * <pre>
      * 提交：NEW -> ACTIVE -> COMMITTING -> COMMITTED
      * 回滚：NEW -> ACTIVE -> ROLLING_BACK -> ROLLED_BACK
-     * 提交未正常返回后尝试回滚：COMMITTING -> ROLLING_BACK -> ROLLED_BACK
+     * 提交未正常返回后尝试回滚：COMMITTING -> ROLLING_BACK -> COMMIT_UNKNOWN
      *
      * COMMITTING 和 ROLLING_BACK 在 JDBC 调用前设置。调用未正常返回时，
      * 状态保持不变，表示操作结果尚未确认。
@@ -356,6 +390,9 @@ public class Transaction<R> {
         ROLLING_BACK,
 
         /** 已确认回滚成功 */
-        ROLLED_BACK
+        ROLLED_BACK,
+
+        /** commit() 未正常返回，后续 rollback() 已正常返回，原提交结果仍未知 */
+        COMMIT_UNKNOWN
     }
 }

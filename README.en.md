@@ -456,6 +456,23 @@ The constants `SqlKit.PARA_ARRAY_KEY`, `SqlKit.SQL_PARA_KEY`, and `WhereDirectiv
     });
 ```
 
+`Db.transaction(atom)` uses the configured default isolation level when starting the outermost transaction. To specify a level explicitly, use `Db.transaction(Isolation.READ_COMMITTED, atom)`. Both overloads support two callbacks.
+
+- `tx.onCommitSuccess(...)` runs after the outermost transaction commits successfully. Use it to invalidate a cache, for example.
+- `tx.onRollbackSuccess(...)` runs after the outermost transaction rolls back successfully without attempting a commit. Use it to delete a newly uploaded file, for example. If `commit()` throws, the outcome remains uncertain even if a subsequent `rollback()` returns normally, so neither callback runs.
+
+The outermost transaction collects callbacks from all nested calls. After connection and `ThreadLocal` cleanup, it runs the callbacks for the confirmed outcome in reverse registration order.
+
+Nested calls on the same thread with the same `DbConfig` share one transaction. The outermost transaction sets the isolation level, which stays the same throughout the transaction.
+
+- A nested call with no explicit isolation level inherits the outer level, even if the configured default is higher.
+- An explicit level in a nested call sets a minimum requirement. If the outer level meets or exceeds it, the nested call runs at the outer level.
+- If the nested call requires a higher level, Aifei marks the entire transaction for rollback and throws `AifeiDbException` before running the nested operation. Catching the exception in the outer call still results in a rollback.
+
+Nested calls no longer raise the isolation level. If your code relied on automatic upgrades, choose a level that meets all nested requirements when starting the outermost transaction.
+
+If you override `TransactionExecutor.execute`, handle a `null` value for `isolation`. It means the caller omitted the isolation level, as in `Db.transaction(atom)`. Calling `Db.transaction(null, atom)` explicitly still throws `IllegalArgumentException`.
+
 ### Batch Operations
 
 Aifei's batch operations support Row / Model objects with different parameter names and counts, resolving a longstanding limitation in JFinal:
@@ -485,6 +502,16 @@ When AI works with complex data, this means:
 This prevents generation complexity from rising sharply as data structures grow more complex.
 
 Batch operations are essential for use cases such as Excel imports. This feature is a major improvement over JFinal.
+
+`Db.batch().batchSize(1000).insert(rows)` executes up to 1,000 statements per JDBC `executeBatch()` call. The outermost transaction commits or rolls back all batches together.
+
+Both `Batch.commitOnBatchSize` methods have been removed. Remove any calls to them and recompile. To commit each group of 1,000 rows independently, run the following loop outside any enclosing transaction.
+
+```java
+for (int i = 0; i < rows.size(); i += 1000) {
+    Db.batchInsert(rows.subList(i, Math.min(i + 1000, rows.size())));
+}
+```
 
 ### Feature Coverage
 
